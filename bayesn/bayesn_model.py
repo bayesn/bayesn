@@ -3,10 +3,12 @@ BayeSN SED Model. Defines a class which allows you to fit or simulate from the
 BayeSN Optical+NIR SED model.
 """
 
+import json
 import os
 import re
 import subprocess
 import sys
+import zipfile
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -3379,6 +3381,23 @@ class SEDmodel(object):
                                     os.path.join(args['outputdir'], f'{textfile_prefix}.LCSUMMARY.TEXT'),
                                     fmt="snana", metachar="")
 
+
+            if args.get('npzfile_prefix'):
+                filename = os.path.join(args['outputdir'], f'{args["npzfile_prefix"]}.FITRES.NPZ')
+                columns = {name: np.asarray(self.fitres_table[name]) for name in self.fitres_table.colnames
+                           if name != 'VARNAMES:'}
+                with open(filename, 'wb') as file:
+                    np.savez_compressed(file, **columns)
+                header = {
+                    'SNANA_VERSION': snana_version,
+                    'BAYESN_VERSION': bayesn_version,
+                    'VERSION_PHOTOMETRY': args.get('version_photometry', args.get('data_table')),
+                    'PROGRAM_NAME': 'run_bayesn',
+                    'TABLE_NAME': 'FITRES',
+                    'FITMODEL_NAME': self.model_dir,
+                }
+                with zipfile.ZipFile(filename, 'a') as file:
+                    file.comment = json.dumps(header).encode('utf-8')
 
         yaml_prefix = args.get('textfile_prefix') or args.get('npzfile_prefix')
         if args['snana'] and yaml_prefix:
