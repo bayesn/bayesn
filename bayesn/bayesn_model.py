@@ -125,27 +125,28 @@ def load_training_systematics(model_dir):
                 'band_shift_names': [str(nm) for nm in d['band_shift_names']]}
 
 
-def merge_systematics(syst_files, output=None, save=True):
+def make_covariance(syst_files, output=None, reference_table=None):
     """
-    Merge response rows in file order, aligning shared labels and zero-filling missing ones.
+    Construct total and per-systematic covariances from survey responses, in file order or the
+    selection and order of reference_table. Writes the upper triangle (row-major, float32).
+    Align shared labels and zero-fill missing ones across surveys.
     Repeated labels are matched in their order within the group; training must use the same artifact.
-    Saves one .SYST.NPZ/.SYST.TEXT table unless save=False, as used by make_covariance.
     """
     if not syst_files:
-        raise ValueError('No systematics files to merge')
-    by_stem = {}  # one file per job, preferring npz when both formats are supplied
+        raise ValueError('No systematics files for covariance')
+    by_stem = {}  # one file per survey, preferring npz when both formats are supplied
     for syst_file in syst_files:
         file_stem = re.sub(r'\.syst\.(npz|text)$', '', syst_file, flags=re.IGNORECASE)
         if file_stem not in by_stem or syst_file.lower().endswith('.npz'):
             by_stem[file_stem] = syst_file
-    jobs, sn_lists, column_indices, group_sizes = [], [], {}, {}
+    surveys, sn_lists, column_indices, group_sizes = [], [], {}, {}
     for syst_file in by_stem.values():
-        job_rows, sn_list, labels_i = read_systematics(syst_file)
-        if job_rows.ndim != 2 or job_rows.shape != (len(sn_list), len(labels_i)):
+        survey_rows, sn_list, labels_i = read_systematics(syst_file)
+        if survey_rows.ndim != 2 or survey_rows.shape != (len(sn_list), len(labels_i)):
             raise ValueError(f'{syst_file}: delta_mu must have one row per SN and one column per label')
-        if not np.isfinite(job_rows).all():
+        if not np.isfinite(survey_rows).all():
             raise ValueError(f'{syst_file}: delta_mu contains non-finite values')
-        label_counts, job_columns = {}, []
+        label_counts, survey_columns = {}, []
         for label in labels_i:
             label = str(label)
             i = label_counts.get(label, 0)
@@ -153,44 +154,23 @@ def merge_systematics(syst_files, output=None, save=True):
             label_counts[label] = i + 1
             if column not in column_indices:
                 column_indices[column] = len(column_indices)
-            job_columns.append(column_indices[column])
+            survey_columns.append(column_indices[column])
         for label, count in label_counts.items():
             if label in group_sizes and count != group_sizes[label]:
                 raise ValueError(f'{syst_file}: {label} has {count} axes, expected {group_sizes[label]}; '
                                  f'shared systematics must have the same axes in every file')
             group_sizes[label] = count
-        jobs.append((job_rows, job_columns))
+        surveys.append((survey_rows, survey_columns))
         sn_lists.append(sn_list)
 
-    delta_mu = np.zeros((sum(rows.shape[0] for rows, _ in jobs), len(column_indices)))
+    delta_mu = np.zeros((sum(rows.shape[0] for rows, _ in surveys), len(column_indices)))
     start = 0
-    for rows, job_columns in jobs:
+    for rows, survey_columns in surveys:
         stop = start + rows.shape[0]
-        delta_mu[start:stop, job_columns] = rows
+        delta_mu[start:stop, survey_columns] = rows
         start = stop
     labels = np.array([label for label, _ in column_indices], dtype=str)
     sn_list = np.concatenate(sn_lists).astype(str)
-    if not save:
-        return delta_mu, sn_list, labels
-    stem = output or re.sub(r'(_SPLIT\d+)?\.syst\.(npz|text)$', '', syst_files[0], flags=re.IGNORECASE)
-    formats = {'npz' if f.lower().endswith('.npz') else 'txt' for f in syst_files}
-    for fmt in formats:
-        extension = 'NPZ' if fmt == 'npz' else 'TEXT'
-        if any(os.path.abspath(f) == os.path.abspath(f'{stem}.SYST.{extension}') for f in syst_files):
-            raise ValueError('Merged output would overwrite an input; give a different output path')
-    write_systematics(stem, delta_mu, sn_list, labels, 'both' if len(formats) == 2 else next(iter(formats)))
-    written = ', '.join('NPZ' if fmt == 'npz' else 'TEXT' for fmt in sorted(formats))
-    print(f'Merged {delta_mu.shape[0]} SNe over {delta_mu.shape[1]} columns into '
-          f'{os.path.basename(stem)}.SYST ({written})')
-    return delta_mu, sn_list, labels
-
-
-def make_covariance(syst_files, output=None, reference_table=None):
-    """
-    Construct total and per-systematic covariances from survey responses, in file order or the
-    selection and order of reference_table. Writes the upper triangle (row-major, float32).
-    """
-    delta_mu, sn_list, labels = merge_systematics(syst_files, save=False)
     if reference_table is not None:
         with open(reference_table) as f:
             for header_row, line in enumerate(f):
@@ -2930,7 +2910,7 @@ class SEDmodel(object):
                 written.append(f'{args["npzfile_prefix"]}.SYST.NPZ')
             if written:
                 print(f'Systematics: per-SN Delta-mu over {delta_mu.shape[1]} columns written to '
-                      f'{", ".join(written)}; merge jobs with --merge_systematics, '
+                      f'{", ".join(written)}; merge splits with SNANA, '
                       f'then construct covariance with --make_covariance')
         self.postprocess(samples, args)
 

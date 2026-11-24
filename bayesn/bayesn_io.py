@@ -2,24 +2,30 @@
 BayeSN I/O utilities for SNANA light curves and systematics response tables.
 """
 
+import json
 import os
 import numpy as np
 import astropy.table as at
 import sncosmo
 import time
+import zipfile
 
 
 def write_systematics(stem, delta_mu, sn_list, labels, fmt):
     """
-    Write a fit's per-SN delta_mu table as {stem}.SYST.NPZ and/or {stem}.SYST.TEXT. The text form is a
+    Write a fit's per-SN delta_mu table as {stem}.SYST.NPZ or {stem}.SYST.TEXT. The text form is a
     SNANA table with a VARNAMES: header and SN: rows; both carry the same arrays.
+    NPZ labels live in the JSON archive header so only per-SN arrays are concatenated during merging.
     """
     if len(labels) != delta_mu.shape[1]:
         raise ValueError(f'{len(labels)} column labels for {delta_mu.shape[1]} columns of delta_mu')
-    if fmt in ('npz', 'both'):
-        with open(f'{stem}.SYST.NPZ', 'wb') as f:
-            np.savez(f, delta_mu=delta_mu, sn_list=np.array(sn_list, dtype=str), labels=np.array(labels, dtype=str))
-    if fmt in ('txt', 'both'):
+    if fmt == 'npz':
+        filename = f'{stem}.SYST.NPZ'
+        with open(filename, 'wb') as f:
+            np.savez(f, delta_mu=delta_mu, sn_list=np.array(sn_list, dtype=str))
+        with zipfile.ZipFile(filename, 'a') as f:
+            f.comment = json.dumps({'labels': np.array(labels, dtype=str).tolist()}).encode('utf-8')
+    if fmt == 'txt':
         with open(f'{stem}.SYST.TEXT', 'w') as f:
             f.write(' '.join(['VARNAMES:', 'CID'] + list(labels)) + '\n')
             for sn, row in zip(sn_list, delta_mu):
@@ -30,7 +36,8 @@ def read_systematics(path):
     """Read a .SYST.NPZ or .SYST.TEXT file back to (delta_mu, sn_list, labels)."""
     if path.lower().endswith('.npz'):
         with np.load(path) as d:
-            return d['delta_mu'], d['sn_list'], d['labels']
+            header = json.loads(d.zip.comment.decode('utf-8'))
+            return d['delta_mu'], d['sn_list'], np.array(header['labels'], dtype=str)
     rows = np.loadtxt(path, dtype=str, ndmin=2)
     return rows[1:, 2:].astype(float), rows[1:, 1], rows[0, 2:]
 
