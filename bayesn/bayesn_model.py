@@ -66,7 +66,7 @@ SYSTEMATIC_NOMINAL = {'mwebv_scale': 1.0, 'mwebv_shift': 0.0, 'mw_rv_shift': 0.0
 
 # every name --systematic accepts; magobs is absent from SYSTEMATIC_NOMINAL and training is not a shift
 SYSTEMATIC_NAMES = {'mwebv_scale', 'mwebv_shift', 'mw_rv_shift', 'redshift_final_shift',
-                    'magobs_shift_zp_params', 'training'}
+                    'magobs_shift_zp_params', 'mag_shift', 'lam_shift', 'training'}
 
 np.seterr(divide='ignore', invalid='ignore')  # Disable divide by zero warnings
 
@@ -465,7 +465,7 @@ class SEDmodel(object):
         self.hsiao_flux = device_put(hsiao_flux.T)
         self.hsiao_flux = jnp.matmul(self.J_l_T_hsiao, self.hsiao_flux)
 
-    def _setup_band_weights(self):
+    def _setup_band_weights(self, mag_shifts=None, lam_shifts=None):
         """
         Sets up the interpolation for the band weights used for photometry as well as calculating the zero points for
         each band. This code is partly based off ParSNiP from Boone+21
@@ -603,11 +603,14 @@ class SEDmodel(object):
             elif units.lower() == 'micron':  # Convert from microns to Angstroms
                 R[:, 0] = R[:, 0] * 1e4
 
-            band_low_lim = R[np.where(R[:, 1] > 0.01 * R[:, 1].max())[0][0], 0]
-            band_up_lim = R[np.where(R[:, 1] > 0.01 * R[:, 1].max())[0][-1], 0]
+            band_lam = R[:, 0] if lam_shifts is None else R[:, 0] + lam_shifts.get(band, 0.)
+            if mag_shifts is not None:
+                offset += mag_shifts.get(band, 0.)
+            in_band = band_lam[R[:, 1] > 0.01 * R[:, 1].max()]
+            band_low_lim, band_up_lim = in_band[0], in_band[-1]
 
             # Convolve the bands to match the sampling of the spectrum.
-            band_conv_transmission = np.interp(band_wave, R[:, 0], R[:, 1], left=0, right=0)
+            band_conv_transmission = np.interp(band_wave, band_lam, R[:, 1], left=0, right=0)
 
             dlamba = np.diff(band_wave)
             dlamba = np.concatenate([dlamba, dlamba[-1:]])
@@ -2150,25 +2153,37 @@ class SEDmodel(object):
                 elif arg == 'systematics_variations':
                     from_cli = {}  # each --systematic is an optional label, then each shift with its values
                     for syst_args in arg_val:
-                        label, shifts, shift = None, {}, None
-                        for syst_arg in syst_args:
-                            if syst_arg in SYSTEMATIC_NAMES:
-                                shift = syst_arg
-                                shifts[shift] = []
-                            elif shift is not None:
-                                shifts[shift].append(syst_arg)
-                            elif label is None:
-                                label = syst_arg
+                        label = syst_args[0] if syst_args[0] not in SYSTEMATIC_NAMES else None
+                        i = 0 if label is None else 1
+                        shifts = {}
+                        while i < len(syst_args):
+                            shift = syst_args[i]
+                            if shift not in SYSTEMATIC_NAMES:
+                                raise ValueError(f'Unknown systematic: {shift}')
+                            start = i + 1
+                            i = start
+                            while i < len(syst_args) and syst_args[i] not in SYSTEMATIC_NAMES:
+                                i += 1
+                            values = syst_args[start:i]
+                            if shift in ('mag_shift', 'lam_shift'):
+                                if not values or len(values) % 2:
+                                    raise ValueError(f'{shift} requires band/offset pairs')
+                                shifts.setdefault(shift, []).extend(values)
+                            elif shift in shifts:
+                                raise ValueError(f'{shift} is repeated in the same --systematic')
                             else:
-                                raise ValueError(f'--systematic {" ".join(syst_args)}: {syst_arg} is not a '
-                                                 f'systematic, and {label} is already the label')
+                                shifts[shift] = values
                         if not shifts:
                             raise ValueError(f'--systematic {" ".join(syst_args)} names no systematic')
                         if 'training' in shifts:
                             if label is not None or len(shifts) > 1:
                                 raise ValueError('training is the model training systematic on its own, so it '
                                                  'takes no label and cannot be joined to a shift')
-                            from_cli['training'] = shifts['training'][0] if shifts['training'] else True
+                            if 'training' in from_cli:
+                                raise ValueError('training was declared more than once')
+                            if len(shifts['training']) > 1:
+                                raise ValueError('training accepts at most one realisation number')
+                            from_cli['training'] = int(shifts['training'][0]) if shifts['training'] else True
                             continue
                         if label is None and len(shifts) == 1:
                             label, = shifts  # one shift, so it names its own column
@@ -2273,6 +2288,11 @@ class SEDmodel(object):
             self.J_l_T = device_put(spline_coeffs_irr(self.model_wave, self.l_knots, KD_l))
             self.tau_knots = device_put(np.array(args['tau_knots'], dtype=float))
             self.KD_t = device_put(invKD_irr(self.tau_knots))
+        method = args.get('systematic_method', 'autodiff')
+        if args['systematics'] and method not in ('autodiff', 'refit'):
+            raise ValueError('systematic_method must be autodiff or refit')
+        if args['systematics'] and method == 'refit':
+            self._apply_refit_shifts(args)
         self.process_dataset(args)
         t = self.data[0, ...]
         self.hsiao_interp = jnp.array([19 + jnp.floor(t), 19 + jnp.ceil(t), jnp.remainder(t, 1)])
@@ -2369,33 +2389,92 @@ class SEDmodel(object):
         # reorder per-training-band shift values into this fit's band order; 0 where a band has no match (align<0)
         return jnp.where(align >= 0, vals[align], 0.0)
 
-    def _setup_systematics(self, args):
-        """
-        Load systematics.npz for this model and check every band in this fit was in the training set.
-        Returns its contents plus fit_align, giving for each band in this fit the index of the matching
-        training band. Each declared shift adds a row to param_sigmas and each label a column, so a label
-        naming several shifts varies them together. Declaring training applies the training mean
-        calibration offsets as well as propagating the posterior; without it those offsets are zero.
-        """
-        systematics, include_training = {}, False
-        for label, value in (args.get('systematics_variations') or {}).items():
+    def _systematic_shifts(self, variations):
+        systematics = {}
+        for label, value in variations.items():
             if label == 'training':
-                include_training = str(value).lower() not in ('false', '0', 'no')
                 continue
             if not isinstance(value, dict):
-                value = {label: value}  # shorthand: one shift, labelled by itself
-            shift_values = {}
-            for shift, shift_value in value.items():
-                vals = shift_value if isinstance(shift_value, (list, tuple)) else [shift_value]
-                if shift == 'magobs_shift_zp_params':
-                    if len(vals) != 3:
-                        raise ValueError(f'{shift} takes three coefficients, got {len(vals)}')
-                    shift_values[shift] = tuple(float(v) for v in vals)
-                elif len(vals) != 1:
-                    raise ValueError(f'{shift} takes one value, got {len(vals)}')
+                value = {label: value}
+            shifts = {}
+            for shift, v in value.items():
+                vals = v if isinstance(v, (list, tuple)) else [v]
+                if shift in ('mag_shift', 'lam_shift'):
+                    if not vals or len(vals) % 2:
+                        raise ValueError(f'{shift} requires band/offset pairs')
+                    for band, offset in zip(vals[::2], vals[1::2]):
+                        if band not in self.band_dict:
+                            raise ValueError(f'{shift}: unknown band {band}')
+                        if (shift, band) in shifts:
+                            raise ValueError(f'{shift} is repeated for {band} in {label}')
+                        shifts[shift, band] = float(offset)
+                elif shift == 'magobs_shift_zp_params' and len(vals) == 3:
+                    shifts[shift] = tuple(map(float, vals))
+                elif shift in SYSTEMATIC_NOMINAL and len(vals) == 1:
+                    shifts[shift] = float(vals[0])
                 else:
-                    shift_values[shift] = float(vals[0])
-            systematics[label] = shift_values
+                    raise ValueError(f'Invalid systematic {shift}: {vals}')
+            systematics[label] = shifts
+        return systematics
+
+    def _apply_refit_shifts(self, args):
+        variations = args['systematics_variations']
+        systematics = self._systematic_shifts(variations)
+        mag_shifts, lam_shifts = {}, {}
+        if 'training' in variations:
+            realisation = variations['training']
+            if type(realisation) is not int or realisation < 1:
+                raise ValueError('A training refit requires a positive realisation number')
+            with np.load(os.path.join(self.model_dir, 'systematics.npz')) as f:
+                draws = f['training_draws']
+                if realisation > len(draws):
+                    raise ValueError(f'Training realisation {realisation} exceeds the {len(draws)} available draws')
+                index = int(np.random.default_rng(0).permutation(len(draws))[realisation - 1])
+                row = draws[index]
+                params = {key: row[lo:hi] for key, (lo, hi) in zip(f['layout_names'], f['layout_bounds'])}
+                bands = f['band_shift_names']
+            args['training_realisation'] = realisation
+            args['training_draw_index'] = index
+            print(f'Training realisation {realisation}: draw index {index}')
+            self.W0 = jnp.array(params['W0'].reshape(self.W0.shape, order='F'))
+            self.W1 = jnp.array(params['W1'].reshape(self.W1.shape, order='F'))
+            self.L_Sigma = jnp.zeros_like(self.L_Sigma).at[np.tril_indices(len(self.L_Sigma))].set(params['L_Sigma'])
+            self.sigma0, self.tauA = params['sigma0'][0], params['tauA'][0]
+            if self.model_type == 'pop_RV':
+                self.mu_R, self.sigma_R = params['mu_R'][0], params['sigma_R'][0]
+            else:
+                self.RV = params['RV'][0]
+            mag_shifts = dict(zip(bands, params['mag_shift']))
+            lam_shifts = dict(zip(bands, params['lam_shift']))
+
+        applied = set()
+        for shifts in systematics.values():
+            for key, value in shifts.items():
+                if key in applied or args.get(key) is not None:
+                    raise ValueError(f'Duplicate refit shift: {key}')
+                applied.add(key)
+                if isinstance(key, tuple):
+                    shift, band = key
+                    offsets = mag_shifts if shift == 'mag_shift' else lam_shifts
+                    offsets[band] = offsets.get(band, 0.) + value
+                elif key == 'magobs_shift_zp_params':
+                    self.magobs_shift_zp_params = value
+                elif key == 'mw_rv_shift':
+                    self.RV_MW += value
+                else:
+                    args[key] = value
+        if mag_shifts or lam_shifts or 'magobs_shift_zp_params' in applied:
+            self._setup_band_weights(mag_shifts, lam_shifts)
+
+    def _setup_autodiff(self, args):
+        variations = args['systematics_variations']
+        systematics = self._systematic_shifts(variations)
+        include_training = variations.get('training', False)
+        if not isinstance(include_training, bool):
+            raise ValueError('Autodiff expects a boolean for training; use refit for a realisation number')
+
+        if args['fit_method'] != 'vi' or args['laplace_method'] != 'lm':
+            raise ValueError('Autodiff systematics requires fit_method=vi and laplace_method=lm')
         shift_rows = {}  # distinct shifts, in order; the value is that shift's row of param_sigmas
         for shifts in systematics.values():
             for shift in shifts:
@@ -2408,16 +2487,7 @@ class SEDmodel(object):
         syst = load_training_systematics(self.model_dir)
         name_to_pos = {n: i for i, n in enumerate(syst['band_shift_names'])}
         fit_band_names = [self.inv_band_dict[int(b)] for b in self.used_band_inds]
-        align, missing = [], []
-        for nm in fit_band_names:
-            pos = name_to_pos.get(nm, -1)
-            align.append(pos)
-            if pos < 0 and nm != 'NULL_BAND':
-                missing.append(nm)
-        if missing:
-            raise ValueError(f'Bands in the fit but absent from the model systematics {self.model_dir}: {missing}. '
-                             f'These have no calibration posterior - retrain, or restrict the fit to trained bands.')
-        syst['fit_align'] = np.array(align)
+        syst['fit_align'] = np.array([name_to_pos.get(nm, -1) for nm in fit_band_names])
         al = jnp.asarray(syst['fit_align'])
         for shift in shift_rows:  # the MC options perturb the data these differentiate about
             if shift == 'magobs_shift_zp_params':
@@ -2490,6 +2560,8 @@ class SEDmodel(object):
                                          f'single amplitude on one stored coefficient vector')
                     syst['magobs_params'] = value
                     offset = 1.0
+                elif isinstance(shift, tuple):
+                    offset = value
                 else:
                     offset = value - SYSTEMATIC_NOMINAL[shift]
                 block[shift_rows[shift], j] = offset
@@ -2498,9 +2570,15 @@ class SEDmodel(object):
         syst['param_sigmas'] = np.pad(syst['param_sigmas'], ((0, len(shift_rows)), (0, len(labels))))
         syst['param_sigmas'][n_model_params:, n_train:] = block
         syst['training_mean'] = np.pad(syst['training_mean'], (0, len(shift_rows)))  # shift rows are offsets
+        syst['band_rows'] = []
         for shift, i in shift_rows.items():
             row = n_model_params + i
-            syst['layout'][shift] = (row, row + 1)
+            if isinstance(shift, tuple):
+                name, band = shift
+                if band in fit_band_names:
+                    syst['band_rows'].append((name, fit_band_names.index(band), row))
+            else:
+                syst['layout'][shift] = (row, row + 1)
         if include_training:
             syst['col_labels'] = ['training'] * n_train + labels
             print(f'  {"training":20s} {n_train} posterior axes')
@@ -2557,6 +2635,8 @@ class SEDmodel(object):
             d['lam_shift'] = self._align_shifts(param_vector[a:b], align)
             a, b = layout['mag_shift']
             d['mag_shift'] = self._align_shifts(param_vector[a:b], align)
+            for shift, band_index, row in syst['band_rows']:
+                d[shift] = d[shift].at[band_index].add(param_vector[row])
             if syst['magobs_params'] is not None:
                 p0, p1, p2 = syst['magobs_params']
                 dm = p0 + p1 * self.zp_moments[:, 0] + p2 * self.zp_moments[:, 1]
@@ -2640,11 +2720,8 @@ class SEDmodel(object):
         args = self.parse_yaml_input(args, cmd_args)
 
         self._syst = None
-        if args['systematics']:  # opt-in: apply training mean shifts, propagate systematics later
-            if args['fit_method'] != 'vi' or args['laplace_method'] != 'lm':
-                raise ValueError('systematics requires fit_method=vi and laplace_method=lm, since the '
-                                 'sensitivity is evaluated at the LM MAP those produce')
-            self._syst = self._setup_systematics(args)
+        if args['systematics'] and args.get('systematic_method', 'autodiff') == 'autodiff':
+            self._syst = self._setup_autodiff(args)
 
         # Set up initialisation for HMC chains
         # -------------------------
@@ -2745,7 +2822,7 @@ class SEDmodel(object):
                 rng_key = PRNGKey(0)
                 mcmc = MCMC(nuts_kernel, num_samples=args['num_samples'], num_warmup=args['num_warmup'],
                             num_chains=args['num_chains'], chain_method=args['chain_method'], progress_bar=False)
-                mcmc.run(rng_key, data[..., None], weights[None, ...], mw_ext[None, ...])
+                mcmc.run(rng_key, data[..., None], weights[None, ...])
                 return {**mcmc.get_samples(group_by_chain=True), **mcmc.get_extra_fields(group_by_chain=True)}
 
             start = timeit.default_timer()
@@ -3396,6 +3473,9 @@ class SEDmodel(object):
                 'CPU_MINUTES': round(cpu_time / 60, 2),
                 'SYSTEMATICS': self._syst is not None,
             }
+            if 'training_draw_index' in args:
+                out_dict['TRAINING_REALISATION'] = args['training_realisation']
+                out_dict['TRAINING_DRAW_INDEX'] = args['training_draw_index']
             with open(f'{yaml_prefix}.YAML', 'w') as file:
                 yaml.dump(out_dict, file)
 

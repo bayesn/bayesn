@@ -46,6 +46,7 @@ parser.add_argument('--num_lcplot', type=float, required=False)
 parser.add_argument('--save_summary', type=float, required=False)
 #CLI overrides for systematics begin here. 
 parser.add_argument('--systematic', dest='systematics_variations', action='append', nargs='+')
+parser.add_argument('--systematic_method', choices=('autodiff', 'refit'))
 parser.add_argument('--make_covariance', type=str, nargs='+',
                     help='Construct joint covariance from survey response tables')
 parser.add_argument('--output', type=str,
@@ -54,7 +55,6 @@ parser.add_argument('--reference_table', type=str,
                     help='FITRES/HD table selecting and ordering SNe for --make_covariance')
 parser.add_argument('--magobs_shift_zp_params', type=float, nargs=3, required=False)
 parser.add_argument('--redshift_final_shift', type=float, required=False)
-parser.add_argument('--mwebv_scale', type=float, required=False)
 parser.add_argument('--mwebv_shift', type=float, required=False)
 
 cmd_args = parser.parse_args()
